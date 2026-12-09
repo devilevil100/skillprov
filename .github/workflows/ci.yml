@@ -1,5 +1,4 @@
-# Selftest everywhere; the demo where there is a POSIX shell. Only Linux has been
-# run by hand, so macOS and Windows results here are the first real evidence.
+# Selftest everywhere; the demo where there is a POSIX shell.
 name: ci
 on: [push, pull_request]
 jobs:
@@ -12,7 +11,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       GITHUB_TOKEN: ${{ github.token }}   # selftest and demo fetch the catalogue from the GitHub API
-    continue-on-error: ${{ matrix.os == 'windows-latest' }}   # no lock, paths from docs only
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

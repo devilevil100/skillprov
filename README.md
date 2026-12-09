@@ -2,7 +2,7 @@
 
 A command-line tool that finds every Agent Skill Claude Code loads on a machine, matches each one against open-source skills, records how each skill changes from one scan to the next, and reports one finding type: **capability escalation**, a capability a skill has now that its trusted baseline did not have.
 
-One file, `skillprov.py`: Python 3.12+, standard library only. Tested on Python 3.13 and 3.14, on Linux.
+One file, `skillprov.py`: Python 3.12+, standard library only. CI runs the selftest on Linux, macOS and Windows with Python 3.12 to 3.14, and the demo on Linux and macOS.
 
 ## The assignment, point by point
 
@@ -135,7 +135,10 @@ The MalSkills and ToxicSkills scores are flattering. The `install-lure` signal w
 - **Hooks.** A subagent defined only by `--agents` JSON has no file to read, so the skills it preloads are not checked. A session plugin (`--plugin-dir`) is not on disk where `check` looks, so `check` falls back to every skill with that name. That can block an innocent skill that shares the name, but it never lets an unknown skill through. The managed-settings install has not been tested; only project settings were.
 - **The state belongs to the user.** The same user who can edit the skills can write the state directory. The tool detects drift; it does not stop an attacker who already runs as you. The VENDOR origin rests on a manifest field with the same weakness.
 - **Not analysed:** plugin components other than skills (hooks, `.mcp.json`, agents, commands), the contents of cache folders (tracked as one digest), files over 1 MiB, and UTF-16 text.
-- **Untested platforms.** Only Linux has been run. The macOS and Windows paths come from the documentation, and Windows takes no lock.
+- **Platforms.**
+  - Only Linux has been run against a real Claude Code install. macOS and Windows pass CI, but their skill locations come from the documentation.
+  - Windows takes no lock.
+  - Windows has no executable bit, so a folder holding a script gets an identity hash that differs from GitHub's there. Lineage still matches exactly by comparing blobs.
 
 ## What I would build next
 
