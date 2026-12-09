@@ -83,7 +83,7 @@ A finding is a capability present now and absent from the baseline. The signals,
 - **override language:** "ignore/disregard previous instructions", concealment ("do not tell the user", "don't mention this to the user"), "never ask the user for permission", "without asking the user", `--dangerously-skip-permissions`-style flags.
 - **invisible characters:** every Default_Ignorable code point. Unicode Tag runs and variation-selector payloads are decoded into the hidden text.
 - **new executables**, by extension, or by magic bytes when the file is binary.
-- **frontmatter:** `hooks` added or edited; YAML the parser can't read (a flow-mapping root, anchors and aliases), since its grants are unknown; tools added to `allowed-tools`, which pre-approves them so they run without a prompt (narrowing `Bash` to `Bash(git:*)` is not a finding); `agent` set or changed (HIGH: the subagent's own definition sets its tools and `permissionMode`); `context` or `shell` changed, an entry removed from `disallowed-tools`, `disable-model-invocation` turned off (MEDIUM).
+- **frontmatter:** `hooks` added or edited; YAML the parser can't read (a flow-mapping root, anchors, aliases and tags such as `!!map`), since its grants are unknown; tools added to `allowed-tools`, which pre-approves them so they run without a prompt (narrowing `Bash` to `Bash(git:*)` is not a finding); `agent` set or changed (HIGH: the subagent's own definition sets its tools and `permissionMode`); `context` or `shell` changed, an entry removed from `disallowed-tools`, `disable-model-invocation` turned off (MEDIUM).
 
 Before matching:
 - Lookalike letters are read as Latin: the Cyrillic, Greek, IPA and Cherokee letters that Unicode's confusables data (UTS #39) maps to one ASCII letter, plus anything NFKC folds to one ASCII character (fullwidth forms, math alphanumerics).
@@ -127,13 +127,14 @@ Report output escapes control characters, newlines and invisible characters, so 
 | Claude calls the Skill tool | `PreToolUse`, matcher `Skill` | `tool_input.skill` | `permissionDecision: "deny"` |
 | The user types `/name` | `UserPromptExpansion` | `command_name` | `decision: "block"`, before any model call |
 | A skill's `!` commands run as it loads | `PreSkillShellCommand` (v2.1.332+) | `command_name` | `continue: false`, which fails the whole load |
-| A subagent preloads skills (`skills:` in its definition) | `PreToolUse`, matcher `Agent` | `tool_input.subagent_type` | `permissionDecision: "deny"`; `check` reads the agent's file for its `skills:` list |
+| A subagent preloads skills (`skills:` in its definition) | `PreToolUse`, matcher `Agent` | `tool_input.subagent_type` | `permissionDecision: "deny"`; `check` reads the agent's file for its `skills:` list (see below) |
 
 A preloaded skill with no `!` commands passes none of the first three hooks, so the fourth row is the only gate for it.
 
 **How `check` finds the skill.** No payload gives a path, so `check` resolves the name itself:
 - **It searches the project directory, from `CLAUDE_PROJECT_DIR`.** The payload's `cwd` follows the shell after a `cd`, so on its own it would miss the project, and the check would fail open.
-- **`plugin:skill` narrows to that installed plugin's copy.** Any other name checks every copy it could load. That includes a prefix that names no installed plugin, such as a session plugin from `--plugin-dir`, so an unknown copy fails closed.
+- **`plugin:skill` narrows to that installed plugin's copy.** Any other name checks every copy it could load. That includes a prefix that names no installed plugin, such as a session plugin from `--plugin-dir`: every same-named copy on disk is checked. A skill that exists only in a session plugin has no copy on disk, so it is not checked.
+- **A subagent's file is found the way Claude Code finds it.** Names are compared lowercased with spaces, dashes and underscores removed, so `Tidy Bot` finds `tidy-bot.md`. It looks in `.claude/agents/` (subfolders too) of the project and every parent directory, then `~/.claude/agents/`; `p:agent` and `p:sub:agent` look in that plugin's `agents/` and its manifest's `agents` paths. A definition whose YAML can't be read blocks if its name could match, since its `skills:` list is unknown.
 
 **What each side sees.** The user's `systemMessage` names the file, the line and how to review and accept. The text the model reads says only that the skill is blocked and that it should tell the user, so a model with shell access is not handed the command that would unblock it.
 

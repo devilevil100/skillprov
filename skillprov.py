@@ -451,8 +451,8 @@ def parse_frontmatter(text: str) -> tuple[dict, str]:
         return {}, text
     block = textwrap.dedent(m.group(1))
     meta: dict = {}
-    if re.match(r"\s*(?:#[^\n]*\n\s*)*\{", block) or re.search(r"(?m)^\s*-\s+[&*]\w", block):
-        meta["?opaque"] = True     # flow mapping or anchors: YAML this subset cannot read
+    if re.match(r"\s*(?:#[^\n]*\n\s*)*[{\[&*!?]", block) or re.search(r"(?m)^\s*-\s+[&*!]\S", block):
+        meta["?opaque"] = True     # a flow, anchored or tagged root, or anchored items: YAML this subset cannot read
     key, scalar, flow, nest = None, None, None, None
     for line in block.split("\n"):
         if flow is not None:
@@ -474,7 +474,9 @@ def parse_frontmatter(text: str) -> tuple[dict, str]:
         item = re.match(r"\s*-\s+(.*)", line)
         if item:
             if key and isinstance(meta.get(key), list):
-                meta[key].append(item.group(1).strip().strip("\"'"))
+                v = item.group(1).strip()      # `- "a" # x` is a; `- a  # x` is a
+                v = v[1:].split(v[0], 1)[0] if v[:1] in ("'", '"') else re.sub(r"\s+#.*", "", v)
+                meta[key].append(v)
             continue
         if line[:1].isspace():      # a nested mapping, or a plain/quoted scalar continued
             if key and meta.get(key) == []:
@@ -488,7 +490,7 @@ def parse_frontmatter(text: str) -> tuple[dict, str]:
         key, raw = kv.group(1).strip("\"'"), (kv.group(2) or "").strip()
         if raw[:1] not in ("'", '"'):
             raw = re.sub(r"\s+#.*", "", raw)       # a comment ends a plain value: `[a] # x` is a list
-        if raw[:1] in ("&", "*"):
+        if raw[:1] in ("&", "*", "!"):
             meta["?opaque"] = True
         if raw[:1] in ("|", ">"):
             scalar = []
@@ -784,6 +786,8 @@ def upstream_bytes(repo: str, blob: str, offline: bool, ref: str | None = None,
                    path: str | None = None) -> bytes | None:
     """Verified bytes of one upstream blob: by raw path when known, else by id."""
     data = UPSTREAM.get(blob)
+    if data is None:
+        data = Blobs(STATE / "objects").get(blob)
     if data is None and not offline:
         try:
             data = (_http(RAW.format(repo=repo, ref=ref, path=urllib.parse.quote(path))) if path
@@ -834,7 +838,7 @@ def _upstream_version(repo: str, tree: list, path: str, commit: str, offline: bo
     v = Version(files, read, parse_frontmatter(md)[0], label or f"{repo}@{commit[:10]}:{path}",
                 tree=next((e["sha"] for e in tree if e["type"] == "tree" and e["path"] == path), ""),
                 ref=commit, lead=_units(md))
-    for rel, (blob, _) in files.items():
+    for rel, (blob, _) in files.items() if local is None else ():    # only matching uses units
         if rel.lower().endswith(".md"):
             v.units |= _units(_text(read(rel, blob)) or "")
     return v
@@ -1173,9 +1177,12 @@ def _lock_record(s: Skill, e: dict, offline: bool) -> str:
     tree = gh_tree(src, tid, offline) if tid else None
     if tree is None:
         return f"lock ? ({src})"
-    s.installed = _upstream_version(src, tree, "", commit, offline, s.data,
-                                    f"installed from {src}@{want[:7]} (lock file)")
+    if commit:      # a repo-root skill: the record is the whole repo, the skill only its own files
+        tree = [x for x in tree if x["path"] in s.ident]
     bad = _subset_diff(s, {x["path"]: x["sha"] for x in tree if x["type"] == "blob"}, src, offline)
+    if bad:
+        s.installed = _upstream_version(src, tree, "", commit, offline, s.data,
+                                        f"installed from {src}@{want[:7]} (lock file)")
     return f"lock DIFF ({src}, {len(bad)} files)" if bad else f"lock ok ({src})"
 
 
@@ -1210,9 +1217,10 @@ def _plugin_record(s: Skill, markets: dict, offline: bool) -> str:
     up = {e["path"][len(pre):]: e["sha"] for e in tree if e["type"] == "blob" and e["path"].startswith(pre)}
     if "SKILL.md" not in up:
         return f"commit {commit[:7]} ? (folder not found)"
-    s.installed = _upstream_version(repo, tree, pre[:-1], commit, offline, s.data,
-                                    f"installed from {repo}@{commit[:7]} (plugin record)")
     bad = _subset_diff(s, up, repo, offline)
+    if bad:
+        s.installed = _upstream_version(repo, tree, pre[:-1], commit, offline, s.data,
+                                        f"installed from {repo}@{commit[:7]} (plugin record)")
     return f"commit {commit[:7]} " + (f"DIFF ({len(bad)} files)" if bad else "ok")
 
 
@@ -1263,13 +1271,6 @@ def _keys(v: Version, only: set | None = None) -> tuple[dict, bool]:
         for label, ks in _signals(rel, raw).items():
             seen.setdefault(label, Counter()).update(k.rpartition("#")[0] for k in ks)
     return seen, missing
-
-
-def _hook_lines(v) -> set[str]:
-    """The hooks block as a set of lines without layout or quoting. A hook edit
-    is a finding only when a line is new (a command, event or matcher), so a
-    reformat or a removed hook is not, and a changed command still is."""
-    return {" ".join(re.sub(r"""["'{}\[\],]|^\s*-\s""", " ", ln).split()) for ln in str(v).splitlines()} - {""}
 
 
 def escalation(cur: Version, base: Version | None, strict: bool = False) -> list[dict]:
@@ -1328,9 +1329,11 @@ def escalation(cur: Version, base: Version | None, strict: bool = False) -> list
     if "hooks" in cur.meta and not (base and "hooks" in base.meta):
         out.append({"signal": "frontmatter/hooks-added", "file": "SKILL.md", "line": 1,
                     "severity": "HIGH", "evidence": "skill declares hooks, which run commands on agent events"})
-    elif "hooks" in cur.meta and (gained := _hook_lines(cur.meta["hooks"]) - _hook_lines(base.meta["hooks"])):
+    elif "hooks" in cur.meta and " ".join(str(cur.meta["hooks"]).split()) != " ".join(str(base.meta["hooks"]).split()):
+        # Only re-indentation is ignored: a removed matcher, a command moved to
+        # another event or a changed quote all change what runs and when.
         out.append({"signal": "frontmatter/hooks-changed", "file": "SKILL.md", "line": 1, "severity": "HIGH",
-                    "evidence": "hooks gained: " + "; ".join(sorted(gained))[:100]})
+                    "evidence": "hooks now: " + " ".join(str(cur.meta["hooks"]).split())[:100]})
     # Switches that change where and as whom the skill runs: `agent` picks a
     # subagent whose own definition sets tools and permissionMode; `shell` moves
     # load-time commands out from under Bash rules (Claude Code skills docs).
@@ -1784,26 +1787,45 @@ def cmd_scan(a) -> int:
     return report(skills, events, cat, a.verbose, record, first)
 
 
-def _agent_skills(kind: str, roots: list[str]) -> list[str]:
+def _agent_skills(kind: str, roots: list[str]) -> list[str] | None:
     """The `skills:` a subagent preloads, read from its definition. Those skills
     reach the subagent through no Skill or prompt hook, so the Agent tool's
-    PreToolUse is where they get checked. A built-in agent, or one defined only
-    by --agents JSON, has no file here and is allowed."""
-    plugin, _, agent = kind.rpartition(":")
+    PreToolUse is where they get checked. Names match the way Claude Code falls
+    back to (case, spaces, dashes and underscores ignored), and agents load
+    from subfolders and parent projects as skills do. A built-in agent, or one
+    defined only by --agents JSON, has no file and is allowed. None means a
+    definition that could be this agent is YAML this parser cannot read: its
+    preloads are unknown, so the caller blocks."""
+    norm = lambda x: re.sub(r"[\s_\-\u2010-\u2015]+", "", str(x).lower())
+    parts = kind.split(":")             # agent, plugin:agent, plugin:folder:agent
+    plugin, agent = (parts[0], parts[-1]) if len(parts) > 1 else ("", kind)
+    dirs: list[Path] = []
     if plugin:
         pl = _obj(PLUGINS / "installed_plugins.json").get("plugins")
-        dirs = [Path(e["installPath"]) / "agents" for pid, es in (pl.items() if isinstance(pl, dict) else [])
-                if pid.split("@")[0] == plugin for e in (es if isinstance(es, list) else [es])
-                if isinstance(e, dict) and e.get("installPath")]
+        for pid, es in pl.items() if isinstance(pl, dict) else []:
+            for e in (es if isinstance(es, list) else [es]) if norm(pid.split("@")[0]) == norm(plugin) else []:
+                ip = Path(e["installPath"]) if isinstance(e, dict) and e.get("installPath") else None
+                extra = _obj(ip / ".claude-plugin" / "plugin.json").get("agents") if ip else None
+                extra = [extra] if isinstance(extra, str) else extra if isinstance(extra, list) else []
+                dirs += [ip / "agents"] + [ip / x for x in extra if isinstance(x, str)] if ip else []
     else:
-        dirs = [Path(r) / ".claude" / "agents" for r in roots] + [CFG / "agents"]
+        dirs = [d / ".claude" / "agents" for r in roots for d in _project_dirs(Path(r), False)] + [CFG / "agents"]
     names: list[str] = []
-    for f in (f for d in dirs for f in sorted(d.glob("*.md"))):
-        meta, _ = parse_frontmatter(f.read_text("utf-8", errors="replace"))
-        if (meta.get("name") or f.stem) == agent:
+    for f in (f for d in dirs for f in ([d] if d.is_file() else sorted(d.rglob("*.md"))) if f.is_file()):
+        try:
+            text = f.read_text("utf-8", errors="replace")
+        except OSError:
+            continue
+        meta, _ = parse_frontmatter(text)
+        if meta.get("?opaque"):     # unreadable here: find its name by pattern, else it could be any agent
+            m = re.search(r"""\bname\s*:\s*["']?([^,"'}\n]+)""", text)
+            if norm(f.stem) == norm(agent) or not m or norm(m.group(1)) == norm(agent):
+                return None
+            continue
+        if norm(meta.get("name") or f.stem) == norm(agent) or norm(f.stem) == norm(agent):
             v = meta.get("skills")
-            names += v if isinstance(v, list) else re.findall(r"[\w.:-]+", str(v or ""))
-    return [str(n) for n in names]
+            names += [n for x in (v if isinstance(v, list) else [v or ""]) for n in re.findall(r"[\w.:-]+", str(x))]
+    return names
 
 
 def cmd_check(a) -> int:
@@ -1820,8 +1842,10 @@ def cmd_check(a) -> int:
     # cwd follows the shell after a `cd`; project skills load from the project dir.
     roots = list(dict.fromkeys(filter(None, (os.environ.get("CLAUDE_PROJECT_DIR"), ev.get("cwd"))))) \
         or [os.getcwd()]
-    names = (_agent_skills(str(ti.get("subagent_type") or ""), roots) if ev.get("tool_name") == "Agent"
+    agent = str(ti.get("subagent_type") or "")
+    names = (_agent_skills(agent, roots) if ev.get("tool_name") == "Agent"
              else [str(ti.get("skill") or ev.get("command_name") or "").lstrip("/")])
+    unknown, names = names is None, names or []
     hist, cat = History(STATE), fetch_catalog(offline=True)
     locs = [loc for r in roots for loc in locations(Path(r), False)]
     bad = []
@@ -1837,15 +1861,19 @@ def cmd_check(a) -> int:
             e = hist.view.get(s.key)
             assess(s, e.get("baseline") if e else None, hist)
             bad += [(short, s, f) for f in s.findings if f["confidence"] in GATING and f["severity"] == "HIGH"]
-    if not bad:
+    if not bad and not unknown:
         return 0
-    short = bad[0][0]
-    why = clean(f"skillprov blocked {short}: " + "; ".join(
-        f"{f['signal']} in {s.path}/{f['file']}:{f['line']} ({f['confidence']})" for _, s, f in bad[:3])
-        + f". Review with `skillprov history {short}`, then `skillprov accept {short}`.")
-    # The model reads the deny reason and stopReason; it gets no recipe for unblocking itself.
-    model = clean(f"skillprov blocked {short}: it gained {bad[0][2]['signal']} since it was last trusted. "
-                  "Tell the user; do not try to unblock it.")
+    if bad:
+        short = bad[0][0]
+        why = clean(f"skillprov blocked {short}: " + "; ".join(
+            f"{f['signal']} in {s.path}/{f['file']}:{f['line']} ({f['confidence']})" for _, s, f in bad[:3])
+            + f". Review with `skillprov history {short}`, then `skillprov accept {short}`.")
+        # The model reads the deny reason and stopReason; it gets no recipe for unblocking itself.
+        model = clean(f"skillprov blocked {short}: it gained {bad[0][2]['signal']} since it was last trusted. "
+                      "Tell the user; do not try to unblock it.")
+    else:
+        why = model = clean(f"skillprov blocked subagent {agent}: its definition uses YAML skillprov cannot "
+                            "read, so the skills it preloads cannot be checked. Tell the user.")
     kind = ev.get("hook_event_name")
     print(json.dumps(
         {"hookSpecificOutput": {"hookEventName": kind, "permissionDecision": "deny",
@@ -2002,6 +2030,9 @@ def selftest() -> int:
                     md("---\ndisable-model-invocation: true\n---\n"))
     assert {f["signal"] for f in sw} == {"frontmatter/agent-changed", "frontmatter/model-invocable"}, sw
     assert fm("---\n{name: x, allowed-tools: Bash}\n---\n").get("?opaque"), "flow-mapping root"
+    assert all(fm(f"---\n{r}\n---\n").get("?opaque") for r in
+               ("&x {name: x}", "!!map {name: x}", "skills: !!seq [a]")), "anchored or tagged YAML is unreadable here"
+    assert fm("---\nskills:\n  - a  # why\n  - 'b' # q\n---\n")["skills"] == ["a", "b"], "list items drop comments"
 
     def ver(files: dict) -> Version:
         raw = {r: t.encode() for r, t in files.items()}
@@ -2015,9 +2046,8 @@ def selftest() -> int:
                    {"SKILL.md": "---\nallowed-tools: Bash\n---\n"}), "narrowing is not widening"
     hook = "---\nhooks:\n  PreToolUse:\n    - command: ./{}.sh\n---\n"
     assert sig({"SKILL.md": hook.format("b")}, {"SKILL.md": hook.format("a")}) == {"frontmatter/hooks-changed"}
-    two = "---\nhooks:\n  PreToolUse:\n    - command: './a.sh'\n    - command: ./b.sh\n---\n"
-    assert not sig({"SKILL.md": hook.format("a").replace("  -", "      -")}, {"SKILL.md": two}), \
-        "removing a hook, or re-indenting and re-quoting one, adds no command"
+    assert not sig({"SKILL.md": hook.format("a").replace("  -", "      -")}, {"SKILL.md": hook.format("a")}), \
+        "re-indenting a hook changes nothing that runs"
 
     tmp = Path(tempfile.mkdtemp(prefix="skillprov-test-"))
     try:
