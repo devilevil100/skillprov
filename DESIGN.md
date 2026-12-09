@@ -22,7 +22,7 @@ A JSON file that should hold an object (a `plugin.json`, a manifest) but holds a
 
 Each skill folder is hashed two ways:
 
-- **Identity** is the folder as git stores it: symlinks as links, no cache folders. Its git tree hash equals GitHub's tree sha for the same folder (the selftest asserts this). It is also the SWHID directory id, and for GitHub sources it is the `skillFolderHash` that the Vercel `skills` CLI records. Upstream matching and install records use this hash.
+- **Identity** is the folder as git stores it: symlinks as links, no cache folders. Its git tree hash equals GitHub's tree sha for the same folder (the selftest asserts this on Linux and macOS). Windows has no executable bit, so there a folder holding a script hashes differently; the exact match then falls back to comparing file blobs, which ignores modes. It is also the SWHID directory id, and for GitHub sources it is the `skillFolderHash` that the Vercel `skills` CLI records. Upstream matching and install records use this hash.
 - **Content** is what Claude can read: symlinks followed, and each cache folder (`node_modules`, `__pycache__`, `.venv`, `venv`, `__pypackages__`) folded into one digest. Change detection uses this hash, so an edit behind a symlink or a planted `.pyc` counts as a change.
 
 The tree hash is computed without recursion, so a folder nested thousands of levels deep cannot crash the scan.

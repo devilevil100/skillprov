@@ -2092,7 +2092,9 @@ def selftest() -> int:
         named = lambda sk, n: next(s for s in sk if s.path.name == n)
 
         # identity: our tree hash equals GitHub's tree sha; a FIFO is skipped, not read
-        assert by["pristine"].tree == up.tree, "tree hash != GitHub"
+        # Windows has no executable bit, so a folder with a script hashes differently
+        # there; the exact match then compares blobs, which ignores modes.
+        assert by["pristine"].tree == up.tree or os.name == "nt", "tree hash != GitHub"
         assert by["pristine"].origin == "PRISTINE" and not by["pristine"].findings
         # a copy of an older upstream version is that version, not a modified HEAD
         if "oldpdf" in by:
